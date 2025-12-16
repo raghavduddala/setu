@@ -3,15 +3,18 @@ import carla
 import argparse
 import cv2
 import numpy as np
+import random
 
 IP = "localhost"
-PORT = 2000
+RPC_PORT = 2000
+TM_PORT = 8000
 IMG_W = 1280
 IMG_H = 720
 FOV = 90  # in degrees
 TP = 0.05  # time period in sec (20 hz)
 TIMEOUT = 40.0
-EPISODE_LEN = 100  # number of ticks for sensor to listen
+EPISODE_LEN = 4000  # number of ticks for sensor to listen
+NUM_NPC_VEHICLES = 8
 
 data_dir = "/home/raghav/code/setu/setufleet/data"
 os.makedirs(data_dir, exist_ok=True)
@@ -45,7 +48,7 @@ def get_sensor_data(**spawn_kwargs):
         1 / TP,
         (IMG_W, IMG_H),
     )
-    carla_client = carla.Client(IP, PORT)
+    carla_client = carla.Client(IP, RPC_PORT)
     carla_client.set_timeout(
         TIMEOUT
     )  # value in seconds for RPC timeout for subsequent calls
@@ -55,15 +58,69 @@ def get_sensor_data(**spawn_kwargs):
     vehicle_spawn_pts = world.get_map().get_spawn_points()
     # town origin used for debugging
     # vehicle_spawn_pts = carla.Transform(carla.Location(x=0.0, y=0.0, z=0.0))
+    # enabling settings for synchronous mode for traffic manager
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = TP
+    # need to set both the world and TM in synchronous mode and fixed delta sec
+    # for the tick(): otherwise the tick would run at the frequency set by the
+    # hardware limit the TM would run at its set TP leading to control commands operated
+    # on the simulator (i.e) the physics in the simulator happening at a different
+    # speed
+    world.apply_settings(settings)
+    world.tick()
 
+    # launch ego vehicle and npc vehicles and register to world
     blueprint_lib = world.get_blueprint_library()
+    # selecting all the npc's to be model-3
+    npc_bps = blueprint_lib.filter("vehicle.tesla.model3*")
     vehicle_bp = blueprint_lib.find(f"vehicle.{vehicle_str}")  # vehicle str
     vehicle = world.spawn_actor(
         vehicle_bp, vehicle_spawn_pts[0]
     )  # select first loc from recommended spawn points
+    world.tick()
+    print("ego-vehicle spawned")
 
-    print("vehicle spawned")
+    # Setup Traffic Manager
+    tm = carla_client.get_trafficmanager(TM_PORT)
+    tm.set_synchronous_mode(True)
+    random.seed(0)
+    tm.set_random_device_seed(0)
+    # need to set both the world and TM in synchronous mode
+    # as the vehicle needs to be communicative with the traffic manager running as a
+    # separate process on a different port
+    npc_actor_batch = []
+    npc_vehicles = []
+    npc_spawn_pts = vehicle_spawn_pts[1:]
+    random.shuffle(npc_spawn_pts)
+    npc_spawn_pts = npc_spawn_pts[:NUM_NPC_VEHICLES]
+    for npc_transform in npc_spawn_pts:
+        # each spwan point is basically a transform (world pose)
+        # selecting the spawn points from index 1 to last as the zeroth index spawn
+        # point is for ego vehicle above
+        npc_bp = random.choice(npc_bps)
+        npc_actor_batch.append(carla.command.SpawnActor(npc_bp, npc_transform))
+    npc_spawn_results = carla_client.apply_batch_sync(npc_actor_batch)
+    world.tick()
 
+    for i, result in enumerate(npc_spawn_results):
+        print(result.has_error())
+        if not result.has_error():
+            npc_vehicles.append(world.get_actor(result.actor_id))
+
+    # set ego vehicle autopilot with TM
+    vehicle.set_autopilot(True, TM_PORT)
+    world.tick()
+
+    # setting npc_vehicles to autopilot with TM
+    for npc_vehicle in npc_vehicles:
+        npc_vehicle.set_autopilot(True, TM_PORT)
+    world.tick()
+
+    # for i, npc in enumerate(npc_vehicles):
+    #     print(f"NPC {i}: autopilot={npc.get_autopilot()}, loc={npc.get_location()}")
+
+    # setup sensor to ego vehicle
     sensor_bp = blueprint_lib.find(f"sensor.{sensor_str}")
     if sensor_str == "camera.rgb":
         sensor_bp.set_attribute("image_size_x", str(IMG_W))
